@@ -8,7 +8,6 @@ from __future__ import annotations
 from mcp.server.fastmcp import FastMCP
 
 from tools._context import ToolContext
-from client.adaptix_client import AdaptixAPIError
 from utils.validation import validate_port, validate_nonempty, resolve_agent_id
 from utils.logging import get_logger
 
@@ -25,13 +24,23 @@ def register_networking_tools(mcp: FastMCP, ctx: ToolContext) -> None:
             return "No active tunnels."
         lines = [f"Found {len(tunnels)} tunnel(s):"]
         for t in tunnels:
-            tid   = t.get("TunnelId", t.get("tunnel_id", "?"))
-            ttype = t.get("Type", t.get("type", "?"))
-            lhost = t.get("Lhost", t.get("lhost", ""))
-            lport = t.get("Lport", t.get("lport", ""))
-            agent = t.get("AgentId", t.get("agent_id", "?"))
-            info  = t.get("Info", t.get("info", ""))
-            lines.append(f"  [{tid}] Type={ttype} {lhost}:{lport} Agent={agent} Info={info!r}")
+            # Field names match adaptix.TunnelData json tags (p_* prefix)
+            tid   = t.get("p_tunnel_id", "?")
+            ttype = t.get("p_type", "?")
+            iface = t.get("p_interface", "")
+            port  = t.get("p_port", "")
+            agent = t.get("p_agent_id", "?")
+            comp  = t.get("p_computer", "")
+            fwd   = ""
+            if t.get("p_fhost"):
+                fwd = f" -> {t.get('p_fhost')}:{t.get('p_fport')}"
+            # Never expose proxy passwords into LLM context / notes files
+            auth  = f" auth={t['p_auth_user']}/****" if t.get("p_auth_user") else ""
+            info  = t.get("p_info", "")
+            lines.append(
+                f"  [{tid}] {ttype} {iface}:{port}{fwd} Agent={agent} ({comp}){auth}"
+                + (f" Info={info!r}" if info else "")
+            )
         return "\n".join(lines)
 
     @mcp.tool(
@@ -55,17 +64,12 @@ def register_networking_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         agent_id = await resolve_agent_id(ctx.client, agent_id)
 
         log.info("tool.socks5", agent_id=agent_id, lhost=lhost, lport=lport)
-        try:
-            tunnel_id = await ctx.client.start_socks5(
-                agent_id=agent_id, lhost=lhost, lport=lport,
-                desc=description, listen=True,
-                use_auth=use_auth, username=socks_username, password=socks_password,
-            )
-            return f"SOCKS5 tunnel started. Tunnel ID: {tunnel_id}\nProxy: socks5://{lhost}:{lport}"
-        except AdaptixAPIError as e:
-            return f"Failed to start SOCKS5: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        tunnel_id = await ctx.client.start_socks5(
+            agent_id=agent_id, lhost=lhost, lport=lport,
+            desc=description, listen=True,
+            use_auth=use_auth, username=socks_username, password=socks_password,
+        )
+        return f"SOCKS5 tunnel started. Tunnel ID: {tunnel_id}\nProxy: socks5://{lhost}:{lport}"
 
     @mcp.tool(
         description=(
@@ -82,15 +86,10 @@ def register_networking_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         agent_id = await resolve_agent_id(ctx.client, agent_id)
 
         log.info("tool.socks4", agent_id=agent_id, lhost=lhost, lport=lport)
-        try:
-            tunnel_id = await ctx.client.start_socks4(
-                agent_id=agent_id, lhost=lhost, lport=lport, desc=description
-            )
-            return f"SOCKS4 tunnel started. Tunnel ID: {tunnel_id}\nProxy: socks4://{lhost}:{lport}"
-        except AdaptixAPIError as e:
-            return f"Failed to start SOCKS4: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        tunnel_id = await ctx.client.start_socks4(
+            agent_id=agent_id, lhost=lhost, lport=lport, desc=description
+        )
+        return f"SOCKS4 tunnel started. Tunnel ID: {tunnel_id}\nProxy: socks4://{lhost}:{lport}"
 
     @mcp.tool(
         description=(
@@ -115,19 +114,14 @@ def register_networking_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         log.info("tool.lportfwd", agent_id=agent_id, lhost=lhost, lport=lport,
                  thost=target_host, tport=target_port)
-        try:
-            tunnel_id = await ctx.client.start_lportfwd(
-                agent_id=agent_id, lhost=lhost, lport=lport,
-                thost=target_host, tport=target_port, desc=description,
-            )
-            return (
-                f"Local port forward started. Tunnel ID: {tunnel_id}\n"
-                f"Route: {lhost}:{lport} → {target_host}:{target_port}"
-            )
-        except AdaptixAPIError as e:
-            return f"Failed: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        tunnel_id = await ctx.client.start_lportfwd(
+            agent_id=agent_id, lhost=lhost, lport=lport,
+            thost=target_host, tport=target_port, desc=description,
+        )
+        return (
+            f"Local port forward started. Tunnel ID: {tunnel_id}\n"
+            f"Route: {lhost}:{lport} → {target_host}:{target_port}"
+        )
 
     @mcp.tool(
         description=(
@@ -150,28 +144,18 @@ def register_networking_tools(mcp: FastMCP, ctx: ToolContext) -> None:
 
         log.info("tool.rportfwd", agent_id=agent_id, port=port,
                  thost=target_host, tport=target_port)
-        try:
-            tunnel_id = await ctx.client.start_rportfwd(
-                agent_id=agent_id, port=port,
-                thost=target_host, tport=target_port, desc=description,
-            )
-            return (
-                f"Reverse port forward started. Tunnel ID: {tunnel_id}\n"
-                f"Agent port: {port} → {target_host}:{target_port}"
-            )
-        except AdaptixAPIError as e:
-            return f"Failed: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        tunnel_id = await ctx.client.start_rportfwd(
+            agent_id=agent_id, port=port,
+            thost=target_host, tport=target_port, desc=description,
+        )
+        return (
+            f"Reverse port forward started. Tunnel ID: {tunnel_id}\n"
+            f"Agent port: {port} → {target_host}:{target_port}"
+        )
 
     @mcp.tool(description="Stop an active tunnel by its ID. Use list_tunnels to find tunnel IDs.")
     async def stop_tunnel(tunnel_id: str) -> str:
         tunnel_id = validate_nonempty(tunnel_id, "tunnel_id")
         log.info("tool.stop_tunnel", tunnel_id=tunnel_id)
-        try:
-            await ctx.client.stop_tunnel(tunnel_id)
-            return f"Tunnel '{tunnel_id}' stopped."
-        except AdaptixAPIError as e:
-            return f"Failed to stop tunnel: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        await ctx.client.stop_tunnel(tunnel_id)
+        return f"Tunnel '{tunnel_id}' stopped."

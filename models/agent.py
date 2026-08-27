@@ -1,5 +1,5 @@
 from __future__ import annotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Agent(BaseModel):
@@ -7,6 +7,7 @@ class Agent(BaseModel):
 
     # Core identity — all use a_ prefix as returned by the API
     id: str               = Field(..., alias="a_id")
+    crc: str              = Field(default="", alias="a_crc")
     name: str             = Field(default="", alias="a_name")
     listener: str         = Field(default="", alias="a_listener")
 
@@ -41,8 +42,7 @@ class Agent(BaseModel):
     mark: str             = Field(default="", alias="a_mark")
     color: str            = Field(default="", alias="a_color")
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
     @property
     def os_name(self) -> str:

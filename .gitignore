@@ -27,6 +27,10 @@ Thumbs.db
 *.log
 *.sqlite3
 
+# Python test/tool caches
+.pytest_cache/
+.cache/
+
 # Temporary files
 /tmp/
 

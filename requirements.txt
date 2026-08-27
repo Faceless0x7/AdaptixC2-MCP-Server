@@ -1,7 +1,7 @@
 # AdaptixC2 MCP Server — Python Dependencies
 
-# MCP SDK
-mcp[cli]>=1.5.0
+# MCP SDK (2.x removed mcp.server.fastmcp — pin until migration)
+mcp[cli]>=1.5.0,<2.0.0
 
 # HTTP client
 httpx>=0.27.0

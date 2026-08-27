@@ -18,6 +18,7 @@ def setup_logging() -> None:
         format="%(message)s",
         stream=sys.stderr,
         level=level,
+        force=True,  # server.py already configured logging at import time
     )
 
     structlog.configure(

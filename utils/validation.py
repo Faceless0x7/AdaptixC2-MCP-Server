@@ -4,6 +4,8 @@ Input validation helpers for MCP tools.
 """
 
 from __future__ import annotations
+
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,23 +37,22 @@ def validate_nonempty(value: str, name: str) -> str:
     return value.strip()
 
 
-async def validate_agent_exists(client: "AdaptixClient", agent_id: str) -> None:
-    """
-    Raises ValidationError if the agent is not found in the current agent list.
-    Accepts both a_id (internal UUID) and a_crc (8-char hex shown in the GUI).
-    """
-    agents = await client.list_agents_raw()
-    valid_ids = set()
-    for a in agents:
-        if a.get("a_id"):
-            valid_ids.add(a["a_id"])
-        if a.get("a_crc"):
-            valid_ids.add(a["a_crc"])
-    if agent_id not in valid_ids:
-        ids = [a.get("a_id", "") for a in agents]
-        raise ValidationError(
-            f"Agent '{agent_id}' not found. Available agents: {ids}"
-        )
+# Short-lived cache for agent id resolution. Every tool call used to hit
+# GET /agent/list; a 10s TTL collapses bursts of tool calls into one list
+# request while staying fresh enough for newly connected agents.
+_AGENT_CACHE_TTL = 10.0
+_agent_cache: dict[str, tuple[float, str]] = {}
+
+
+def _cache_get(agent_id: str) -> str | None:
+    hit = _agent_cache.get(agent_id)
+    if hit and (time.monotonic() - hit[0]) < _AGENT_CACHE_TTL:
+        return hit[1]
+    return None
+
+
+def _cache_put(agent_id: str, canonical: str) -> None:
+    _agent_cache[agent_id] = (time.monotonic(), canonical)
 
 
 async def resolve_agent_id(client: "AdaptixClient", agent_id: str) -> str:
@@ -60,16 +61,25 @@ async def resolve_agent_id(client: "AdaptixClient", agent_id: str) -> str:
     Accepts both a_id (internal) and a_crc (GUI-visible 8-char hex).
     Raises ValidationError if the agent is not found.
 
-    Used by _helpers.exec_cmd to normalize identifiers.
+    Results are cached briefly to avoid an /agent/list request per tool call.
     """
     agent_id = validate_agent_id(agent_id)
+    cached = _cache_get(agent_id)
+    if cached:
+        return cached
     agents = await client.list_agents_raw()
     for a in agents:
         aid  = a.get("a_id", "")
         acrc = a.get("a_crc", "")
         if agent_id in (aid, acrc):
+            _cache_put(agent_id, aid)
             return aid  # always return canonical a_id
     ids = [a.get("a_id", "") for a in agents]
     raise ValidationError(
         f"Agent '{agent_id}' not found. Available agents: {ids}"
     )
+
+
+async def validate_agent_exists(client: "AdaptixClient", agent_id: str) -> str:
+    """Backwards-compatible alias of resolve_agent_id — returns canonical id."""
+    return await resolve_agent_id(client, agent_id)

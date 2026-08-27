@@ -9,7 +9,7 @@ from __future__ import annotations
 from mcp.server.fastmcp import FastMCP
 
 from tools._context  import ToolContext
-from utils.validation import validate_agent_id, validate_agent_exists
+from utils.validation import validate_agent_id, validate_agent_exists, validate_nonempty, ValidationError
 from utils.logging   import get_logger
 
 log = get_logger("tools.agents")
@@ -43,6 +43,8 @@ def register_agent_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         return (
             f"Agent Details:\n"
             f"  ID:          {agent.id}\n"
+            f"  CRC (GUI):   {agent.crc or 'n/a'}\n"
+            f"  Type:        {agent.name}\n"
             f"  Computer:    {agent.computer}\n"
             f"  Domain:      {agent.domain}\n"
             f"  Username:    {agent.username}\n"
@@ -63,8 +65,7 @@ def register_agent_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         "This removes the C2 record — it does NOT kill the implant process."
     ))
     async def kill_agent(agent_id: str) -> str:
-        agent_id = validate_agent_id(agent_id)
-        await validate_agent_exists(ctx.client, agent_id)
+        agent_id = await validate_agent_exists(ctx.client, agent_id)  # canonical a_id
         await ctx.agent_svc.remove_agent(agent_id)
         log.info("tool.kill_agent", agent_id=agent_id)
         return f"Agent '{agent_id}' removed from the teamserver."
@@ -74,9 +75,12 @@ def register_agent_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         "agent_ids: comma-separated list of agent IDs."
     ))
     async def tag_agent(agent_ids: str, tag: str) -> str:
+        tag = validate_nonempty(tag, "tag")
         ids = [i.strip() for i in agent_ids.split(",") if i.strip()]
         if not ids:
-            return "Error: provide at least one agent_id."
+            raise ValidationError(
+                "agent_ids must contain at least one comma-separated agent ID"
+            )
         await ctx.client.agent_set_tag(ids, tag)
         return f"Tag '{tag}' applied to agents: {', '.join(ids)}"
 

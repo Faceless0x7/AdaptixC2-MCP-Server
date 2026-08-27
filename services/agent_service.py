@@ -33,11 +33,15 @@ class AgentService:
         return agents
 
     async def get_agent(self, agent_id: str) -> Optional[Agent]:
-        """Look up a specific agent by ID."""
-        agents = await self.list_agents()
-        for a in agents:
-            if a.id == agent_id:
-                return a
+        """Look up an agent by internal a_id or GUI-visible a_crc."""
+        raw_list = await self._client.list_agents_raw()
+        for raw in raw_list:
+            if agent_id in (raw.get("a_id"), raw.get("a_crc")):
+                try:
+                    return Agent.model_validate(raw)
+                except Exception as e:
+                    log.warning("agent.parse_error", error=str(e), raw=str(raw)[:200])
+                    return None
         return None
 
     async def remove_agent(self, agent_id: str) -> None:

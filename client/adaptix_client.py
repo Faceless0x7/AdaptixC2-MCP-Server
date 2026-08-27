@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import time
+import uuid
 from typing import Any, Optional
 
 import httpx
@@ -43,6 +44,7 @@ class AdaptixClient:
         self._base_url = Config.base_url()
         self._username = Config.USERNAME
         self._password = Config.PASSWORD
+        self._verify_ssl: bool | str = Config.verify_ssl()
 
         self._access_token: Optional[str] = None
         self._refresh_token: Optional[str] = None
@@ -50,11 +52,12 @@ class AdaptixClient:
 
         self._client: Optional[httpx.AsyncClient] = None
         self._started: bool = False
-        self._refreshing: bool = False
+        # Guards start() and token refresh against concurrent callers.
+        # asyncio primitives no longer bind to the event loop at creation
+        # (Python >= 3.10), so constructing the lock here is safe even
+        # before anyio.run / mcp.run starts the loop.
+        self._lock = asyncio.Lock()
         self.ws_cond = asyncio.Condition()
-        # NOTE: no asyncio.Lock here — creating asyncio primitives before the
-        # event loop starts (i.e. before anyio.run / mcp.run) causes subtle
-        # failures in Python 3.13. MCP stdio is single-threaded so no lock needed.
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -66,14 +69,25 @@ class AdaptixClient:
         await self.close()
 
     async def start(self) -> None:
-        """Create the underlying httpx client and authenticate."""
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            verify=Config.VERIFY_SSL,
-            timeout=60.0,
-        )
-        await self.login()
-        self._started = True
+        """Create the underlying httpx client and authenticate (idempotent)."""
+        async with self._lock:
+            if self._started:
+                return
+            if self._client is not None:
+                # Re-entry after a failed login: never leak the old client.
+                await self._client.aclose()
+            self._client = httpx.AsyncClient(
+                base_url=self._base_url,
+                verify=self._verify_ssl,
+                timeout=60.0,
+            )
+            try:
+                await self.login()
+                self._started = True
+            except Exception:
+                await self._client.aclose()
+                self._client = None
+                raise
 
     async def _ensure_started(self) -> None:
         """Lazily start and authenticate if not yet done."""
@@ -93,7 +107,9 @@ class AdaptixClient:
         payload = {
             "username": self._username,
             "password": self._password,
-            "version":  "1.0",
+            # The server stores this as a JWT claim; "v1.2" (SMALL_VERSION)
+            # additionally enables sync-packet batching on the WebSocket.
+            "version":  "v1.2",
         }
         resp = await self._raw_post("/login", payload)
         if "access_token" not in resp or "refresh_token" not in resp:
@@ -127,13 +143,13 @@ class AdaptixClient:
     async def _ensure_token(self) -> None:
         """Ensure the access token is valid, refreshing if necessary."""
         margin = Config.TOKEN_REFRESH_MARGIN
-        if time.time() >= (self._token_expiry - margin):
-            if not self._refreshing:
-                self._refreshing = True
-                try:
-                    await self._refresh()
-                finally:
-                    self._refreshing = False
+        if time.time() < (self._token_expiry - margin):
+            return
+        async with self._lock:
+            # Re-check under the lock — another request may have refreshed
+            # the token while this coroutine was waiting.
+            if time.time() >= (self._token_expiry - margin):
+                await self._refresh()
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._access_token}"}
@@ -154,37 +170,72 @@ class AdaptixClient:
 
     # ── Low-level helpers ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _unwrap(r: httpx.Response) -> Any:
+        """Validate an HTTP response and unwrap its JSON payload.
+
+        Handles two server quirks:
+        - Auth/routing failures return the profile's HTML error page with a
+          non-descript status (typically 404) instead of JSON — surface a
+          readable auth error instead of a cryptic httpx status error.
+        - Business failures return HTTP 200 with {"ok": false, "message": ...}
+          for both POST and GET (list) endpoints.
+        """
+        if r.status_code >= 400:
+            is_html = "text/html" in r.headers.get("content-type", "")
+            if is_html or not r.headers.get("content-type", "").startswith("application/json"):
+                # Teamserver camouflages auth/routing failures (bad or expired
+                # token, wrong credentials) as its HTML error page.
+                hint = "authentication failed — token expired/invalid or bad credentials"
+                if r.request.url.path.endswith("/login"):
+                    hint = "login failed — check ADAPTIX_USERNAME / ADAPTIX_PASSWORD"
+                raise AdaptixAPIError(
+                    f"HTTP {r.status_code} from {r.request.url.path}: {hint}"
+                )
+            r.raise_for_status()  # JSON error body — keep the standard exception
+        try:
+            data = r.json()
+        except ValueError as exc:
+            # Non-JSON body (e.g. HTML masquerading as 200)
+            raise AdaptixAPIError(
+                f"Teamserver returned non-JSON response for {r.request.url}: "
+                f"{r.text[:120]!r}"
+            ) from exc
+        # Business failures come back as HTTP 200 {"ok": false, "message": ...}
+        # for both POST and GET (list) endpoints. Login/refresh responses
+        # have no "ok" field and pass through untouched.
+        if isinstance(data, dict) and data.get("ok") is False:
+            raise AdaptixAPIError(data.get("message", "Unknown error"))
+        return data
+
     async def _raw_post(self, path: str, payload: Any) -> dict:
         """POST without auth header (for login/refresh)."""
         if self._client is None:
             raise RuntimeError("Client not started — call start() first")
         r = await self._client.post(path, json=payload)
-        r.raise_for_status()
-        return r.json()
+        data = self._unwrap(r)
+        if not isinstance(data, dict):
+            raise AdaptixAPIError(f"Unexpected response from {path}: {data!r}")
+        return data
 
     async def _post(self, path: str, payload: Any = None) -> dict:
-        """Authenticated POST, raises AdaptixAPIError on ok=false."""
+        """Authenticated POST; raises AdaptixAPIError on ok=false."""
         await self._ensure_started()
         await self._ensure_token()
         if self._client is None:
             raise RuntimeError("Client not started")
         r = await self._client.post(path, json=payload or {}, headers=self._headers())
-        r.raise_for_status()
-        data = r.json()
-        if isinstance(data, dict) and data.get("ok") is False:
-            raise AdaptixAPIError(data.get("message", "Unknown error"))
-        return data
+        data = self._unwrap(r)
+        return data if isinstance(data, dict) else {"data": data}
 
     async def _get(self, path: str, params: Optional[dict] = None) -> Any:
-        """Authenticated GET, returns parsed JSON (dict or list)."""
+        """Authenticated GET, returns parsed JSON (dict, list or null)."""
         await self._ensure_started()
         await self._ensure_token()
         if self._client is None:
             raise RuntimeError("Client not started")
         r = await self._client.get(path, params=params or {}, headers=self._headers())
-        r.raise_for_status()
-        # List endpoints return raw JSON arrays
-        return r.json()
+        return self._unwrap(r)
 
     async def _get_bytes(self, path: str, params: Optional[dict] = None) -> bytes:
         """Authenticated GET returning raw bytes (screenshots, files)."""
@@ -231,7 +282,7 @@ class AdaptixClient:
         ssl_ctx: Optional[ssl_mod.SSLContext] = None
         if ws_base.startswith("wss://"):
             ssl_ctx = ssl_mod.create_default_context()
-            if not Config.VERIFY_SSL:
+            if not Config.verify_ssl():
                 ssl_ctx.check_hostname = False
                 ssl_ctx.verify_mode = ssl_mod.CERT_NONE
 
@@ -265,6 +316,31 @@ class AdaptixClient:
 
     async def get_upload_otp(self, file_id: str) -> str:
         return await self.generate_otp("tmp_upload", {"id": file_id})
+
+    async def upload_temp_file(self, filename: str, content: bytes) -> str:
+        """Upload file bytes to the teamserver temp storage (OTP-protected).
+
+        Returns the file_id to reference in a subsequent `upload` agent
+        command as {"local_file": {"__file_ref": <file_id>}} — the server
+        resolves the marker to the base64 content (resolveFileRefs).
+        """
+        await self._ensure_started()
+        await self._ensure_token()
+        if self._client is None:
+            raise RuntimeError("Client not started")
+
+        file_id = f"mcp-{uuid.uuid4().hex}"
+        otp = await self.get_upload_otp(file_id)
+        r = await self._client.post(
+            f"/otp/upload/temp?otp={otp}",
+            files={"file": (filename, content)},
+        )
+        if r.status_code >= 400:
+            raise AdaptixAPIError(
+                f"Temp upload failed (HTTP {r.status_code}): {r.text[:120]}"
+            )
+        log.info("upload.temp_stored", file_id=file_id, size=len(content))
+        return file_id
 
     # ── Session/Sync ────────────────────────────────────────────────────────
 
@@ -314,20 +390,24 @@ class AdaptixClient:
         agent_id: str,
         cmdline: str,
         args: dict,
-        agent_name: str = "beacon",
         ui: bool = False,         # False = command appears in console. True = hidden background task (e.g. file browser)
         hook_id: str = "",
         handler_id: str = "",
-        wait_answer: bool = False,
+        wait_answer: bool = True,
     ) -> None:
         """Send a structured command to an agent.
-        
-        Both 'id' (agent ID) and 'name' (agent type, e.g. 'beacon') are required
-        by the AdaptixC2 Go server's CommandData struct.
+
+        The agent type is resolved server-side from `id` — the server's
+        CommandData struct has no "name" field (unknown fields are ignored).
+
+        wait_answer=True makes the teamserver validate and create the task
+        synchronously, so command-parsing errors (unknown command, bad agent
+        id, inactive agent) come back as ok=false immediately. It does NOT
+        wait for the agent's response — task results are polled separately
+        by TaskService.
         """
         payload = {
             "id":             agent_id,
-            "name":           agent_name,    # REQUIRED: agent type (e.g. "beacon")
             "cmdline":        cmdline,
             "data":           json.dumps(args),
             "ui":             ui,

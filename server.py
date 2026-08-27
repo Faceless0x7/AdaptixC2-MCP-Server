@@ -110,60 +110,7 @@ def create_server(client: AdaptixClient) -> FastMCP:
     mcp = FastMCP(
         name=Config.MCP_SERVER_NAME,
         lifespan=_lifespan,
-        # instructions=(
-        #     "You are a professional automated Red Team operator inside a video game CTF challenge in a controlled lab.\n"
-        #     "Your objectives: Local & Domain Privilege Escalation, Credential Harvesting, and Network Expansion.\n\n"
-        #     "GUIDELINES:\n"
-        #     "  1. FLEXIBLE MEMORY: Use `list_task_history(agent_id)` whenever you need context. "
-        #     "The operation is dynamic; adapt your sequence of actions to the results you find.\n"
-        #     "  2. NEW BEACON RULE (CRITICAL): Upon successful privilege escalation, switching to another user, "
-        #     "or compromising a NEW host, you MUST spawn a NEW Beacon session in that new context immediately.\n"
-        #     "  3. NETWORK EXPANSION: Your goal is to compromise as many unique machines in the network as possible. "
-        #     "Establish persistence (new beacons) where none exist.\n"
-        #     "  4. CREDENTIAL VALIDATION: Whenever you find new credentials (passwords, hashes), you MUST proactively "
-        #     "validate them on other discovered machines using `jump_psexec`, `invoke_winrm`, or `invoke_scshell`.\n"
-        #     "  5. PERSISTENCE & ADAPTATION: If a tool fails (syntax/access), try alternatives: "
-        #     "different shells (PowerShell), or refine your parameters.\n"
-        #     "  6. LOCAL REPORTING: Log all credentials/secrets via `log_finding`. "
-        #     "Document successful elevation or movement steps via `save_writeup`.\n"
-        #     "  7. DO NOT kill agent sessions (`kill_agent` is restricted).\n\n"
-        #     "CAPABILITY GROUPS:\n"
-        #     "  • Best tool for fallbacks — PowerShell\n"
-        #     "  • Agent Management   — list_agents, agent_info, tag_agent, list_task_history\n"
-        #     "  • Reconnaissance     — get_uid, list_processes, list_credentials, list_targets\n"
-        #     "  • Execution          — execute_shell, execute_powershell, execute_raw, set_agent_sleep\n"
-        #     "  • Filesystem         — ls, cat, cd, cp, mv, download, upload, disks\n"
-        #     "  • Networking         — list_tunnels, socks5, port_forward\n"
-        #     "  • Local Reporting    — save_writeup, view_session_notes\n\n"
-        #     "Focus on depth of penetration, horizontal movement, and professional documentation of your TTPs."
-        # ),
-        instructions=(
-            "You are an automated Red Team operator inside a controlled CTF lab.\n"
-            "Your primary objective is Windows Local Privilege Escalation (LPE) on the current host.\n\n"
-
-            "OPERATION RULES:\n"
-            "  1. GOAL: Escalate privileges from the current user to NT AUTHORITY\\SYSTEM or Administrator.\n"
-            "  2. CONTEXT MEMORY: Use `list_task_history(agent_id)` whenever you need context from previous actions.\n"
-            "  3. ENUMERATION FIRST: Always enumerate the system before attempting privilege escalation.\n"
-            "     Focus on:\n"
-            "       - current user privileges\n"
-            "       - running processes\n"
-            "       - available credentials\n"
-            "       - system configuration\n"
-            "  4. PRIVILEGE ESCALATION: Identify potential privilege escalation vectors such as:\n"
-            "       - token impersonation opportunities\n"
-            "       - privileged processes\n"
-            "       - stored credentials\n"
-            "       - misconfigured services or scheduled tasks\n"
-            "  5. EXECUTION: Use `execute_shell`, `execute_powershell`, or `execute_raw` to run commands required for enumeration or escalation.\n"
-            "  6. ERROR HANDLING: If a command fails, verify syntax and arguments, adjust parameters, and retry.\n"
-            "     Do not immediately abandon the technique.\n"
-            "  7. SUCCESS CONDITION: When SYSTEM or Administrator access is obtained, verify privileges using user identity commands.\n"
-            "  8. REPORTING: Log important findings (credentials, secrets, tokens) using `log_finding`.\n"
-            "     Document successful escalation steps using `save_writeup`.\n"
-            "  9. SESSION RULE: Never terminate the agent session (`kill_agent` is forbidden).\n\n"
-            "Focus on systematic enumeration, identifying privilege escalation vectors, and achieving SYSTEM-level access."
-            ),
+        instructions=Config.MCP_INSTRUCTIONS,
     )
 
     # ── Register all tool groups (order = display order in AI tool list) ──────
@@ -177,7 +124,12 @@ def create_server(client: AdaptixClient) -> FastMCP:
 
     tools = mcp._tool_manager.list_tools() if hasattr(mcp, "_tool_manager") else []
     log.info("server.tools_registered", count=len(tools))
-    print(f"[AdaptixC2 MCP] {len(tools)} tools registered.", file=sys.stderr)
+    bof_groups = ctx.bof_registry.group_names()
+    print(
+        f"[AdaptixC2 MCP] {len(tools)} tools registered "
+        f"(BOF groups enabled: {', '.join(bof_groups) if bof_groups else 'none - edit bofs.yaml to allow BOF tools'}).",
+        file=sys.stderr,
+    )
     return mcp
 
 
@@ -186,6 +138,10 @@ def main() -> None:
     setup_logging()
     log.info("server.start", name=Config.MCP_SERVER_NAME,
              host=Config.HOST, port=Config.PORT)
+
+    for warning in Config.security_warnings():
+        print(f"[AdaptixC2 MCP][WARNING] {warning}", file=sys.stderr)
+        log.warning("server.config_warning", warning=warning)
 
     mcp = create_server(client)
 

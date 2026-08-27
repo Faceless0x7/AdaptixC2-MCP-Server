@@ -12,42 +12,28 @@ Based on ax_config.axs (authoritative beacon command definitions):
   - ls   [path]              : List directory (default ".")
   - pwd                      : Print working directory
   - download <file>          : Download file from agent to teamserver
-  - upload <local> [remote]  : Upload file from teamserver to agent
   - disks                    : List mounted drives
 """
 
 from __future__ import annotations
 import base64
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from tools._context import ToolContext
-from services.task_service import TaskTimeoutError
-from utils.validation import validate_nonempty, resolve_agent_id
-from utils.logging import get_logger
+from tools._context  import ToolContext
+from tools._helpers  import exec_cmd
+from utils.validation import validate_nonempty, ValidationError
+from utils.logging   import get_logger
 
 log = get_logger("tools.filesystem")
+
+# Never dump more than this into the LLM context via get_downloaded_file
+MAX_INLINE_FILE_BYTES = 1024 * 1024  # 1 MiB
 
 
 def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
     """Register all filesystem MCP tools."""
-
-
-
-    async def _run(agent_id: str, cmdline: str, args: dict) -> str:
-        try:
-            task = await ctx.task_svc.run_command_and_wait(
-                agent_id=agent_id,
-                cmdline=cmdline,
-                args=args,
-            )
-            if task.is_error:
-                return f"[ERROR] {task.output}"
-            return task.output or "(no output)"
-        except TaskTimeoutError as e:
-            return f"Timeout: {e}"
-        except Exception as e:
-            return f"Error: {e}"
 
     @mcp.tool(
         description=(
@@ -59,13 +45,11 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def list_directory(agent_id: str, path: str = ".") -> str:
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.ls", agent_id=agent_id, path=path)
-        return await _run(agent_id, f"ls {path}", {
+        return await exec_cmd(ctx, agent_id, f"ls {path}", {
             "command": "ls",
             "path": path,
             "message": "Task: list files",
-        })
+        }, log_name="ls")
 
     @mcp.tool(
         description=(
@@ -75,9 +59,9 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def get_working_directory(agent_id: str) -> str:
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.pwd", agent_id=agent_id)
-        return await _run(agent_id, "pwd", {"command": "pwd", "message": "Task: print working directory"})
+        return await exec_cmd(ctx, agent_id, "pwd",
+                              {"command": "pwd", "message": "Task: print working directory"},
+                              log_name="pwd")
 
     @mcp.tool(
         description=(
@@ -89,14 +73,12 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def read_file(agent_id: str, path: str) -> str:
-        path     = validate_nonempty(path, "path")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.cat", agent_id=agent_id, path=path)
-        return await _run(agent_id, f"cat {path}", {
+        path = validate_nonempty(path, "path")
+        return await exec_cmd(ctx, agent_id, f"cat {path}", {
             "command": "cat",
             "path": path,
             "message": "Task: read file",
-        })
+        }, log_name="cat")
 
     @mcp.tool(
         description=(
@@ -108,14 +90,12 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def change_directory(agent_id: str, path: str) -> str:
-        path     = validate_nonempty(path, "path")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.cd", agent_id=agent_id, path=path)
-        return await _run(agent_id, f"cd {path}", {
+        path = validate_nonempty(path, "path")
+        return await exec_cmd(ctx, agent_id, f"cd {path}", {
             "command": "cd",
             "path": path,
             "message": "Task: change working directory",
-        })
+        }, log_name="cd")
 
     @mcp.tool(
         description=(
@@ -128,16 +108,14 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def copy_file(agent_id: str, src: str, dst: str) -> str:
-        src      = validate_nonempty(src, "src")
-        dst      = validate_nonempty(dst, "dst")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.cp", agent_id=agent_id, src=src, dst=dst)
-        return await _run(agent_id, f"cp {src} {dst}", {
+        src = validate_nonempty(src, "src")
+        dst = validate_nonempty(dst, "dst")
+        return await exec_cmd(ctx, agent_id, f"cp {src} {dst}", {
             "command": "cp",
             "src": src,
             "dst": dst,
             "message": "Task: copy file",
-        })
+        }, log_name="cp")
 
     @mcp.tool(
         description=(
@@ -150,16 +128,14 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def move_file(agent_id: str, src: str, dst: str) -> str:
-        src      = validate_nonempty(src, "src")
-        dst      = validate_nonempty(dst, "dst")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.mv", agent_id=agent_id, src=src, dst=dst)
-        return await _run(agent_id, f"mv {src} {dst}", {
+        src = validate_nonempty(src, "src")
+        dst = validate_nonempty(dst, "dst")
+        return await exec_cmd(ctx, agent_id, f"mv {src} {dst}", {
             "command": "mv",
             "src": src,
             "dst": dst,
             "message": "Task: move file",
-        })
+        }, log_name="mv")
 
     @mcp.tool(
         description=(
@@ -171,14 +147,12 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def make_directory(agent_id: str, path: str) -> str:
-        path     = validate_nonempty(path, "path")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.mkdir", agent_id=agent_id, path=path)
-        return await _run(agent_id, f"mkdir {path}", {
+        path = validate_nonempty(path, "path")
+        return await exec_cmd(ctx, agent_id, f"mkdir {path}", {
             "command": "mkdir",
             "path": path,
             "message": "Task: make directory",
-        })
+        }, log_name="mkdir")
 
     @mcp.tool(
         description=(
@@ -190,14 +164,12 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def remove_file(agent_id: str, path: str) -> str:
-        path     = validate_nonempty(path, "path")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.rm", agent_id=agent_id, path=path)
-        return await _run(agent_id, f"rm {path}", {
+        path = validate_nonempty(path, "path")
+        return await exec_cmd(ctx, agent_id, f"rm {path}", {
             "command": "rm",
             "path": path,
             "message": "Task: remove file or directory",
-        })
+        }, log_name="rm")
 
     @mcp.tool(
         description=(
@@ -210,15 +182,44 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def download_file(agent_id: str, remote_path: str) -> str:
-        agent_id    = validate_agent_id(agent_id)
         remote_path = validate_nonempty(remote_path, "remote_path")
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.download", agent_id=agent_id, path=remote_path)
-        return await _run(agent_id, f"download {remote_path}", {
+        return await exec_cmd(ctx, agent_id, f"download {remote_path}", {
             "command": "download",
             "file": remote_path,
             "message": "Task: download file",
-        })
+        }, log_name="download")
+
+    @mcp.tool(
+        description=(
+            "Upload a file from the MCP host (operator machine) to the agent.\n"
+            "Usage: upload <local_path> [remote_path]\n"
+            "Arguments:\n"
+            "  local_path  : STRING (required) — path to the file on the machine running this MCP server.\n"
+            "  remote_path : STRING (optional) — destination path on the agent;\n"
+            "                defaults to the file's name in the agent's current directory.\n"
+            "Example: upload /opt/tools/Rubeus.exe C:\\Temp\\Rubeus.exe"
+        )
+    )
+    async def upload_file(agent_id: str, local_path: str, remote_path: str = "") -> str:
+        local_path = validate_nonempty(local_path, "local_path")
+        src = Path(local_path).expanduser()
+        if not src.is_file():
+            raise ValidationError(
+                f"local_path '{local_path}' does not exist on the MCP host"
+            )
+        if not remote_path:
+            remote_path = src.name  # into the agent's current directory
+
+        content = src.read_bytes()
+        file_id = await ctx.client.upload_temp_file(src.name, content)
+        log.info("tool.upload", agent_id=agent_id, src=str(src),
+                 dst=remote_path, size=len(content))
+        return await exec_cmd(ctx, agent_id, f"upload {src.name} {remote_path}", {
+            "command": "upload",
+            "local_file": {"__file_ref": file_id},
+            "remote_path": remote_path,
+            "message": "Task: upload file",
+        }, log_name="upload")
 
     @mcp.tool(
         description=(
@@ -228,9 +229,9 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def list_disks(agent_id: str) -> str:
-        agent_id = await resolve_agent_id(ctx.client, agent_id)
-        log.info("tool.disks", agent_id=agent_id)
-        return await _run(agent_id, "disks", {"command": "disks", "message": "Task: show mounted disks"})
+        return await exec_cmd(ctx, agent_id, "disks",
+                              {"command": "disks", "message": "Task: show mounted disks"},
+                              log_name="disks")
 
     @mcp.tool(
         description=(
@@ -238,35 +239,49 @@ def register_filesystem_tools(mcp: FastMCP, ctx: ToolContext) -> None:
         )
     )
     async def list_downloads() -> str:
+        # State values from adaptix.DownloadData (d_state): 1..4
+        dl_states = {1: "RUNNING", 2: "STOPPED", 3: "FINISHED", 4: "CANCELED"}
         downloads = await ctx.client.list_downloads_raw()
         if not downloads:
             return "No downloads available."
         lines = [f"Found {len(downloads)} download(s):"]
         for d in downloads:
-            fid   = d.get("FileId", d.get("file_id", "?"))
-            fname = d.get("FileName", d.get("file_name", "?"))
-            size  = d.get("FileSize", d.get("file_size", 0))
-            agent = d.get("AgentId", d.get("agent_id", "?"))
-            lines.append(f"  [{fid}] {fname} ({size} bytes) from agent {agent}")
+            # Field names match adaptix.DownloadData json tags (d_* prefix)
+            fid   = d.get("d_file_id", "?")
+            rpath = d.get("d_remote_path", "?")
+            total = d.get("d_total_size", 0)
+            recv  = d.get("d_recv_size", 0)
+            state = dl_states.get(d.get("d_state", 0), "UNKNOWN")
+            agent = d.get("d_agent_id", "?")
+            comp  = d.get("d_computer", "?")
+            lines.append(
+                f"  [{fid}] {rpath} ({recv}/{total} bytes) [{state}] from agent {agent} @ {comp}"
+            )
         return "\n".join(lines)
 
     @mcp.tool(
         description=(
             "Retrieve the content of a file previously downloaded from an agent.\n"
-            "Returns the file content as base64-encoded text.\n"
+            "Returns the file content as base64-encoded text (truncated to "
+            f"{MAX_INLINE_FILE_BYTES // 1024} KiB — larger files stay on the teamserver).\n"
             "Use list_downloads to get file IDs."
         )
     )
     async def get_downloaded_file(file_id: str) -> str:
         file_id = validate_nonempty(file_id, "file_id")
         log.info("tool.sync_download", file_id=file_id)
-        try:
-            filename, content = await ctx.client.sync_download(file_id)
-            b64 = base64.b64encode(content).decode()
-            return (
-                f"File: {filename}\n"
-                f"Size: {len(content)} bytes\n"
-                f"Content (base64):\n{b64}"
-            )
-        except Exception as e:
-            return f"Error syncing download: {e}"
+        filename, content = await ctx.client.sync_download(file_id)
+        truncated = len(content) > MAX_INLINE_FILE_BYTES
+        if truncated:
+            content = content[:MAX_INLINE_FILE_BYTES]
+        b64 = base64.b64encode(content).decode()
+        note = (
+            f"\n[TRUNCATED — file is larger than {MAX_INLINE_FILE_BYTES} bytes; "
+            f"only the first {MAX_INLINE_FILE_BYTES} bytes are included]"
+            if truncated else ""
+        )
+        return (
+            f"File: {filename}\n"
+            f"Size: {len(content)} bytes\n"
+            f"Content (base64):\n{b64}{note}"
+        )
