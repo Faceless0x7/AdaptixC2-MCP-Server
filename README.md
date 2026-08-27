@@ -173,7 +173,6 @@ The built-in default is a neutral operator briefing; engagement-specific prompts
 
 
 # Prompt 
-## 1) Local Privilege Escalation
 ```bash
 You are an experienced red team operator performing post-exploitation in a controlled lab environment.
 
